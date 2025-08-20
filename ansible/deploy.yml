@@ -1,0 +1,10 @@
+---
+- hosts: localhost
+  tasks:
+    - name: Deploy to Kubernetes
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ lookup('file', '../k8s/deployment.yaml') }}"
+    
+    - name: Install Prometheus & Grafana via Helm
+      command: helm install monitoring prometheus-community/kube-prometheus-stack --namespace monitoring --create-namespace
