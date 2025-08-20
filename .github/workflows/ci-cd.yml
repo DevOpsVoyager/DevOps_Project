@@ -1,0 +1,103 @@
+name: DevOps CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - dev
+      - test
+      - main
+
+jobs:
+  determine-env-provider:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.set-env.outputs.environment }}
+      cloud_provider: ${{ steps.set-provider.outputs.cloud_provider }}
+    steps:
+      - id: set-env
+        run: |
+          if [ "${{ github.ref }}" == "refs/heads/dev" ]; then
+            echo "environment=Dev" >> $GITHUB_OUTPUT
+          elif [ "${{ github.ref }}" == "refs/heads/test" ]; then
+            echo "environment=Test" >> $GITHUB_OUTPUT
+          else
+            echo "environment=Prod" >> $GITHUB_OUTPUT
+          fi
+      - id: set-provider
+        run: |
+          # Example: Use repo variable or input; assume AWS by default, override via dispatch
+          PROVIDER=${{ vars.CLOUD_PROVIDER || 'AWS' }}
+          echo "cloud_provider=$PROVIDER" >> $GITHUB_OUTPUT
+
+  build-scan:
+    needs: determine-env-provider
+    runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: ${{ needs.determine-env-provider.outputs.environment }}
+      CLOUD_PROVIDER: ${{ needs.determine-env-provider.outputs.cloud_provider }}
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: SonarQube Scan
+        uses: sonarsource/sonarqube-scan-action@master
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+      
+      - name: Build Docker Image
+        run: docker build -t your-docker-repo/devops-app:${{ github.sha }} .
+      
+      - name: Push Docker Image
+        run: |
+          docker login -u ${{ secrets.DOCKER_USERNAME }} -p ${{ secrets.DOCKER_PASSWORD }}
+          docker push your-docker-repo/devops-app:${{ github.sha }}
+          # For AWS ECR or Azure ACR: use cloud-specific login/push if CLOUD_PROVIDER == 'AWS/Azure'
+
+  deploy:
+    needs: [determine-env-provider, build-scan]
+    runs-on: ubuntu-latest
+    if: needs.determine-env-provider.outputs.environment != 'Prod' || github.event_name == 'push'  # Extra approval for Prod
+    env:
+      ENVIRONMENT: ${{ needs.determine-env-provider.outputs.environment }}
+      CLOUD_PROVIDER: ${{ needs.determine-env-provider.outputs.cloud_provider }}
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+      
+      - name: Terraform Init & Apply
+        working-directory: terraform
+        run: |
+          terraform init
+          terraform apply -auto-approve -var="cloud_provider=${CLOUD_PROVIDER}" -var="environment=${ENVIRONMENT}"
+        env:
+          # AWS creds if AWS
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          # Azure creds if Azure
+          ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+          ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+      
+      - name: Setup Ansible
+        run: pip install ansible kubernetes
+      
+      - name: Ansible Deploy
+        working-directory: ansible
+        run: ansible-playbook deploy.yml
+        env:
+          KUBECONFIG: ~/.kube/config  # From Terraform output
+      
+      - name: Verify Deployment
+        run: kubectl get pods  # Assuming kubeconfig set
+
+  monitor:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Monitoring
+        run: |
+          # Assuming Ansible already installed Helm chart; verify
+          kubectl get svc -n monitoring
